@@ -22,6 +22,8 @@
 #include <errno.h>
 #include "ftmatch.h"
 
+/* Default bulk endpoints; dev_open reads the real ones from the descriptors
+ * because firmware variants differ (e.g. 0x01/0x82 on bcdDevice 20.03). */
 #define EP_OUT 0x03
 #define EP_IN  0x81
 #define FRAME_LEN (3 + 1 + FT_IMG_W * FT_IMG_H * 2 + 1)
@@ -39,12 +41,19 @@
 static const guint8 cmd_status[]  = { 0x02, 0x00, 0x03, 0x80, 0x02, 0x01, 0x80 };
 static const guint8 cmd_capture[] = { 0x02, 0x00, 0x01, 0x81, 0x80 };
 
+typedef struct
+{
+  GUsbDevice *usb;
+  guint8      ep_in, ep_out;
+} UsbLink;
+
 struct _FpiDeviceFocaltechC652
 {
   FpDevice   parent;
   int        threshold;
   int        enroll_stage;
   GPtrArray *enroll_touches;        /* ft_features* */
+  UsbLink    link;                  /* set in dev_open */
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceFocaltechC652, fpi_device_focaltech_c652, FPI,
@@ -189,12 +198,12 @@ gallery_learn (Gallery *g, ft_features *touch)
 /* USB, run in the worker thread                                        */
 
 static gboolean
-request (GUsbDevice *usb, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize size,
+request (const UsbLink *l, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize size,
          gsize *got, GCancellable *c, GError **error)
 {
   gsize n, total = 0;
 
-  if (!g_usb_device_bulk_transfer (usb, EP_OUT, (guint8 *) cmd, cmd_len, &n, 1000, c, error))
+  if (!g_usb_device_bulk_transfer (l->usb, l->ep_out, (guint8 *) cmd, cmd_len, &n, 1000, c, error))
     return FALSE;
   if (n != cmd_len)
     {
@@ -203,7 +212,7 @@ request (GUsbDevice *usb, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize s
     }
   while (total < size)
     {
-      if (!g_usb_device_bulk_transfer (usb, EP_IN, buf + total, size - total, &n, 2000, c, error))
+      if (!g_usb_device_bulk_transfer (l->usb, l->ep_in, buf + total, size - total, &n, 2000, c, error))
         return FALSE;
       if (n == 0)
         break;
@@ -224,7 +233,7 @@ frame_ok (const guint8 *b, gsize n)
   if (n < 6 || b[0] != 0x02)
     return FALSE;
   len = (b[1] << 8) | b[2];
-  if (len < 2 || n != 3 + len + 1)
+  if (len < 2 || n < 3 + len + 1)       /* some firmware pads after the checksum */
     return FALSE;
   for (gsize i = 1; i < 3 + len; i++)
     x ^= b[i];
@@ -233,14 +242,14 @@ frame_ok (const guint8 *b, gsize n)
 
 /* 1 finger present, 0 absent, -1 error */
 static int
-finger_state (GUsbDevice *usb, GCancellable *c, GError **error)
+finger_state (const UsbLink *l, GCancellable *c, GError **error)
 {
   guint8 b[64];
   gsize n;
 
-  if (!request (usb, cmd_status, sizeof cmd_status, b, sizeof b, &n, c, error))
+  if (!request (l, cmd_status, sizeof cmd_status, b, sizeof b, &n, c, error))
     return -1;
-  if (!frame_ok (b, n) || n != 6 || b[4] > 1)
+  if (!frame_ok (b, n) || n < 6 || b[4] > 1)
     {
       g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, "invalid finger status frame");
       return -1;
@@ -250,7 +259,7 @@ finger_state (GUsbDevice *usb, GCancellable *c, GError **error)
 
 /* Wait for a finger to be lifted, then placed, then read one image. */
 static gboolean
-capture_touch (GUsbDevice *usb, guint16 *px, GCancellable *c, GError **error)
+capture_touch (const UsbLink *l, guint16 *px, GCancellable *c, GError **error)
 {
   guint8 frame[FRAME_LEN + 64];
   int stable = 0, f;
@@ -261,9 +270,9 @@ capture_touch (GUsbDevice *usb, guint16 *px, GCancellable *c, GError **error)
    * interval discarded a new touch made while the UI already requested it. */
   while (stable < RELEASE_READINGS)
     {
-      if ((f = finger_state (usb, c, error)) < 0)
+      if ((f = finger_state (l, c, error)) < 0)
         return FALSE;
-      if (f == 1 && !request (usb, cmd_capture, sizeof cmd_capture, frame, sizeof frame, &n, c, error))
+      if (f == 1 && !request (l, cmd_capture, sizeof cmd_capture, frame, sizeof frame, &n, c, error))
         return FALSE;
       stable = f == 0 ? stable + 1 : 0;
       if (stable < RELEASE_READINGS)
@@ -271,16 +280,16 @@ capture_touch (GUsbDevice *usb, guint16 *px, GCancellable *c, GError **error)
     }
   for (stable = 0; stable < 2; )
     {
-      if ((f = finger_state (usb, c, error)) < 0)
+      if ((f = finger_state (l, c, error)) < 0)
         return FALSE;
       stable = f == 1 ? stable + 1 : 0;
       if (stable < 2)
         g_usleep (50000);
     }
   g_usleep (150000);                       /* let the finger settle flat */
-  if (!request (usb, cmd_capture, sizeof cmd_capture, frame, sizeof frame, &n, c, error))
+  if (!request (l, cmd_capture, sizeof cmd_capture, frame, sizeof frame, &n, c, error))
     return FALSE;
-  if (n != FRAME_LEN || !frame_ok (frame, n))
+  if (n < FRAME_LEN || !frame_ok (frame, n))
     {
       g_set_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL, "bad image frame (%zu bytes)", n);
       return FALSE;
@@ -319,7 +328,7 @@ scan_worker (GTask *task, gpointer source, gpointer data, GCancellable *c)
   GError *error = NULL;
   guint16 px[FT_IMG_W * FT_IMG_H];
 
-  if (!capture_touch (fpi_device_get_usb_device (dev), px, c, &error))
+  if (!capture_touch (&FPI_DEVICE_FOCALTECH_C652 (dev)->link, px, c, &error))
     {
       g_task_return_error (task, error);
       return;
@@ -553,9 +562,49 @@ dev_verify_identify (FpDevice *dev)
 /* ------------------------------------------------------------------ */
 /* Open / close                                                         */
 
+/* Pick the bulk IN/OUT endpoints of interface 0, keeping the defaults if the
+ * descriptors cannot be read. */
+static void
+find_endpoints (UsbLink *l, GUsbDevice *usb)
+{
+  g_autoptr(GPtrArray) ifaces = g_usb_device_get_interfaces (usb, NULL);
+
+  l->usb = usb;
+  l->ep_in = EP_IN;
+  l->ep_out = EP_OUT;
+  for (guint i = 0; ifaces && i < ifaces->len; i++)
+    {
+      GUsbInterface *iface = g_ptr_array_index (ifaces, i);
+      g_autoptr(GPtrArray) eps = NULL;
+      gboolean in_found = FALSE, out_found = FALSE;
+
+      if (g_usb_interface_get_number (iface) != 0 || g_usb_interface_get_alternate (iface) != 0)
+        continue;
+      eps = g_usb_interface_get_endpoints (iface);
+      for (guint k = 0; eps && k < eps->len; k++)
+        {
+          GUsbEndpoint *ep = g_ptr_array_index (eps, k);
+
+          if (g_usb_endpoint_get_direction (ep) == G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST && !in_found)
+            {
+              l->ep_in = g_usb_endpoint_get_address (ep);
+              in_found = TRUE;
+            }
+          else if (g_usb_endpoint_get_direction (ep) == G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE && !out_found)
+            {
+              l->ep_out = g_usb_endpoint_get_address (ep);
+              out_found = TRUE;
+            }
+        }
+      break;
+    }
+  fp_dbg ("using endpoints IN 0x%02x OUT 0x%02x", l->ep_in, l->ep_out);
+}
+
 static void
 dev_open (FpDevice *dev)
 {
+  FpiDeviceFocaltechC652 *self = FPI_DEVICE_FOCALTECH_C652 (dev);
   GError *error = NULL;
   GUsbDevice *usb = fpi_device_get_usb_device (dev);
   guint8 b[64];
@@ -567,7 +616,8 @@ dev_open (FpDevice *dev)
       fpi_device_open_complete (dev, error);
       return;
     }
-  while (g_usb_device_bulk_transfer (usb, EP_IN, b, sizeof b, &n, 100, NULL, NULL) && n > 0)
+  find_endpoints (&self->link, usb);
+  while (g_usb_device_bulk_transfer (usb, self->link.ep_in, b, sizeof b, &n, 100, NULL, NULL) && n > 0)
     ;                                     /* drain stale data */
   fpi_device_open_complete (dev, NULL);
 }
