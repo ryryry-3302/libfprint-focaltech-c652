@@ -11,12 +11,21 @@ static const int *states;
 static size_t state_count, state_index;
 static int command, captures, short_write, corrupt_status;
 static gulong slept;
+static GCancellable *cancel_on_sleep;
+static int cancel_endpoint;
+static guint transfers;
 
-static void mock_sleep(gulong us) { slept += us; }
+static void mock_sleep(gulong us) {
+  slept += us;
+  if (cancel_on_sleep) g_cancellable_cancel(cancel_on_sleep);
+}
 static gboolean mock_transfer(GUsbDevice *usb, guint8 ep, guint8 *buf, gsize len,
                               gsize *got, guint timeout, GCancellable *c, GError **err)
 {
-  if (c && g_cancellable_set_error_if_cancelled(c, err)) return FALSE;
+  /* GUsb's synchronous transfer ignores cancellation. The driver, not this
+   * mock, must check it. Otherwise this test hides a real stuck-worker bug. */
+  transfers++;
+  if (c && ep == cancel_endpoint) g_cancellable_cancel(c);
   if (ep == EP_OUT) {
     command = buf[3]; *got = len - (short_write ? 1 : 0); return TRUE;
   }
@@ -80,5 +89,28 @@ int main(void)
   guint16 pixels[FT_IMG_W * FT_IMG_H];
   g_assert_false(capture_touch(NULL, pixels, cancel, &err));
   g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error(&err);
+
+  // Abort while waiting for release/finger, even though USB ignores cancel.
+  g_cancellable_reset(cancel);
+  states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+  cancel_on_sleep = cancel;
+  g_assert_false(capture_touch(NULL, pixels, cancel, &err));
+  g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpuint(state_index, ==, 1);
+  cancel_on_sleep = NULL; g_clear_error(&err);
+
+  // Abort during OUT and during IN. No next packet/command may be submitted.
+  for (int ep = 0; ep < 2; ++ep) {
+    g_cancellable_reset(cancel);
+    states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+    cancel_endpoint = ep ? EP_IN : EP_OUT;
+    transfers = 0;
+    g_assert_cmpint(finger_state(NULL, cancel, &err), ==, -1);
+    g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_cmpuint(transfers, ==, ep ? 2 : 1);
+    g_clear_error(&err);
+  }
+  cancel_endpoint = 0;
   puts("capture protocol tests passed");
 }

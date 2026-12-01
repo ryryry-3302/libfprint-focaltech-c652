@@ -13,6 +13,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <libusb.h>
+#include "private_io.h"
+#include "usb_drain.h"
 
 #define VID     0x2808
 #define PID     0xc652
@@ -75,8 +77,11 @@ int main(int argc, char **argv)
     }
 
     /* Drain any stale data the sensor might have queued. */
-    while (libusb_bulk_transfer(h, EP_IN, buf, sizeof buf, &n, 100) == 0 && n > 0)
-        hexdump("stale", buf, n);
+    r = drain_usb_endpoint(h, EP_IN);
+    if (r != 0) {
+        fprintf(stderr, "cannot drain sensor: %s\n", libusb_error_name(r));
+        libusb_release_interface(h, 0); libusb_close(h); libusb_exit(NULL); return 1;
+    }
 
     puts("== status poll ==");
     int recognised = 0;
@@ -119,8 +124,11 @@ int main(int argc, char **argv)
             total += n;
         hexdump("image start", img, total);
         printf("image bytes received: %d (FT9362/0752 expects 12166)\n", total);
-        FILE *f = fopen("capture.raw", "wb");
-        if (f) { fwrite(img, 1, total, f); fclose(f); puts("saved to capture.raw"); }
+        if (private_write_file("capture.raw", img, total) != 0) {
+            perror("capture.raw");
+            libusb_release_interface(h, 0); libusb_close(h); libusb_exit(NULL); return 1;
+        }
+        puts("saved to capture.raw");
     }
 out:
     libusb_release_interface(h, 0);

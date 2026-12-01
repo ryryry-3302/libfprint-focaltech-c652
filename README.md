@@ -4,7 +4,9 @@ Open-source Linux work for the **FocalTech fingerprint sensor, USB `2808:c652`**
 (Holtek bridge, FT9362 family), found in some recent laptops. No Linux driver
 supports this sensor out of the box.
 
-**Status:** working libfprint driver (v0.1). Usable for fingerprint login and `sudo`.
+**Status:** experimental libfprint driver. This branch adds capture, parser and
+biometric-export hardening. See [security notes](docs/SECURITY.md) and
+[validation results](docs/VALIDATION.md) before installing it.
 
 | Part | State |
 |---|---|
@@ -12,7 +14,7 @@ supports this sensor out of the box.
 | Capture tools (`tools/`) | ✅ Working |
 | Open-source matcher (`bench/`) | ⚠️ About 55% genuine accept at 0/40 false accept. Not good enough yet |
 | Vendor matcher under Wine (`engine-harness/`) | ✅ Reference oracle: 60% genuine at 0/40 false. See [docs/ENGINE.md](docs/ENGINE.md) |
-| libfprint driver (`src/focaltech_c652.c`) | ✅ Works with fprintd: 65% per touch, 0/10 false. Improves as it learns |
+| libfprint driver (`src/focaltech_c652.c`) | Experimental; fixed enrollment gallery, no persistent self-learning |
 
 ## Install (Ubuntu 24.04)
 
@@ -69,13 +71,16 @@ To enable fingerprint auth for `sudo` / `polkit`, add `auth sufficient pam_fprin
 - **Matching:** RANSAC alignment against every enrolled touch. A match needs at
   least 6 inliers (wrong fingers scored at most 5 in testing). Configure this in
   `/etc/libfprint-focaltech-c652.conf`.
-- **Learning:** touches that match with a clear margin (score at least 8) are
-  added to a root-only side file (`/var/lib/fprint/focaltech-c652/`, up to 40),
-  so acceptance improves with use.
+- **Storage:** the driver uses only the enrolled template managed by fprintd.
+  It no longer saves or loads extra learned touches. Old `.upd` files require
+  a one-time cleanup described in [security notes](docs/SECURITY.md).
 - **Security:** a 64×80 sensor is convenience-grade. Our tests had 0 false
   accepts out of 50 wrong-finger touches, but that is a small sample.
 
-### Measured (one user)
+### Historical measurements (original release, one user)
+
+These results used the original persistent-learning implementation. They are
+not measurements of this branch; see [current validation](docs/VALIDATION.md).
 
 | Test | Result |
 |---|---|
@@ -89,7 +94,9 @@ To enable fingerprint auth for `sudo` / `polkit`, add `auth sufficient pam_fprin
 sudo apt install libusb-1.0-0-dev libfprint-2-tod-dev libfprint-2-dev libopencv-dev meson ninja-build
 make                      # USB research tools
 meson setup build && ninja -C build
-FP_TOD_DRIVERS_DIR=$PWD/build FT_C652_STATE_DIR=$PWD/data/state ./build/fptest enroll data/print.bin
+meson test -C build --print-errorlogs
+mkdir -p data
+FP_TOD_DRIVERS_DIR=$PWD/build ./build/fptest enroll data/print.bin
 ```
 
 ## Access without root
@@ -105,7 +112,12 @@ sudo udevadm control --reload && sudo udevadm trigger
 - `tools/probe`: sends the status command and prints the replies.
   `tools/probe capture` saves one image to `capture.raw`.
 - `tools/capture <label> <count>`: collects a dataset into
-  `data/dataset/<label>/NN.pgm` (64×80, 16-bit PGM).
+  `dataset/<label>/NN.pgm` relative to the current directory (64×80, 16-bit PGM).
+  Run it from a private data directory. Labels contain letters, digits, `-`, `_`.
+
+Diagnostic exports are written atomically with mode `0600`. Capture/gallery
+directories use `0700`; directory symlinks are rejected. CSV output redirected
+by the shell still follows the shell's umask, so use `umask 077` for score files.
 
 ## Matching research
 
