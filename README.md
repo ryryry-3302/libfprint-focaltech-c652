@@ -14,15 +14,25 @@ supports this sensor out of the box.
 | Vendor matcher under Wine (`engine-harness/`) | ✅ Reference oracle: 60% genuine at 0/40 false. See [docs/ENGINE.md](docs/ENGINE.md) |
 | libfprint driver (`src/focaltech_c652.c`) | ✅ Works with fprintd: 65% per touch, 0/10 false. Improves as it learns |
 
-## Install (Ubuntu 24.04)
+## Install (Ubuntu 24.04 / 26.04)
+
+### From the PPA
+
+```sh
+sudo add-apt-repository ppa:ryry-3302/fingerprint
+sudo apt install libfprint-2-tod1-focaltech-c652
+fprintd-enroll -f right-index-finger     # 40 touches: move around your fingertip
+sudo pam-auth-update --enable fprintd    # fingerprint for login and sudo
+```
 
 ### From the .deb
 
-Download `libfprint-2-tod1-focaltech-c652_*_amd64.deb` from
+Download the `.deb` for your Ubuntu version
+(`libfprint-2-tod1-focaltech-c652_*_ubuntu24.04_amd64.deb` or `..._ubuntu26.04_amd64.deb`) from
 [Releases](https://github.com/ryryry-3302/libfprint-focaltech-c652/releases), then:
 
 ```sh
-sudo apt install ./libfprint-2-tod1-focaltech-c652_*_amd64.deb
+sudo apt install ./libfprint-2-tod1-focaltech-c652_*_ubuntu$(lsb_release -rs)_amd64.deb
 fprintd-enroll -f right-index-finger     # 40 touches: move around your fingertip
 sudo pam-auth-update --enable fprintd    # fingerprint for login and sudo
 ```

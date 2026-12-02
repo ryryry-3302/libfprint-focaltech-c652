@@ -9,20 +9,33 @@ on:
       tag:
         description: 'Release tag (e.g. v0.1.1)'
         required: true
+      ppa_series:
+        description: 'Ubuntu series to upload to the PPA (space separated)'
+        required: false
+        default: 'noble resolute'
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+          - ubuntu: '26.04'
     runs-on: ubuntu-24.04
+    container: ubuntu:${{ matrix.ubuntu }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          apt-get update
+          apt-get install -y \
             build-essential meson ninja-build pkg-config \
             libfprint-2-tod-dev libfprint-2-dev libgusb-dev libopencv-dev \
             debhelper devscripts dpkg-dev
@@ -32,12 +45,30 @@ jobs:
           meson setup build --buildtype=release
           meson compile -C build
           meson test -C build --print-errorlogs
+          rm -rf build
 
       - name: Build .deb package
         run: |
           dpkg-buildpackage -us -uc -b
           mkdir -p dist
-          mv ../*.deb dist/
+          for f in ../*.deb; do
+            b=$(basename "$f" _amd64.deb)
+            mv "$f" "dist/${b}_ubuntu${{ matrix.ubuntu }}_amd64.deb"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-ubuntu${{ matrix.ubuntu }}
+          path: dist/*.deb
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -47,7 +78,7 @@ jobs:
           files: dist/*.deb
 
   ppa-upload:
-    needs: build-and-release
+    needs: build
     runs-on: ubuntu-24.04
     if: vars.PPA_TARGET != ''
     steps:
@@ -70,13 +101,31 @@ jobs:
           KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')
           echo "GPG_KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
 
-      - name: Build and upload source package to PPA
+      # debian/changelog targets one series (e.g. noble), which is uploaded
+      # with the plain version. Every other series gets a "+<series>1" rebuild
+      # so Launchpad sees a distinct, higher version for each upload.
+      - name: Build and upload source packages to PPA
         env:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          PPA_SERIES: ${{ inputs.ppa_series || 'noble resolute' }}
         run: |
+          VERSION=$(dpkg-parsechangelog -S Version)
+          BASE=$(dpkg-parsechangelog -S Distribution)
+          MAINT=$(dpkg-parsechangelog -S Maintainer)
+          export DEBFULLNAME="${MAINT% <*}"
+          export DEBEMAIL=$(echo "$MAINT" | sed 's/.*<\(.*\)>/\1/')
           if [ -n "$GPG_PASSPHRASE" ]; then
-            debuild -S -sa -k"$GPG_KEY_ID" -p"gpg --batch --yes --pinentry-mode loopback --passphrase $GPG_PASSPHRASE"
+            SIGN="gpg --batch --yes --pinentry-mode loopback --passphrase $GPG_PASSPHRASE"
           else
-            debuild -S -sa -k"$GPG_KEY_ID" -p"gpg --batch --yes"
+            SIGN="gpg --batch --yes"
           fi
-          dput "${{ vars.PPA_TARGET }}" ../*.changes
+          for series in $PPA_SERIES; do
+            git checkout -- debian/changelog
+            v="$VERSION"
+            if [ "$series" != "$BASE" ]; then
+              v="${VERSION}+${series}1"
+              dch -v "$v" -D "$series" --force-distribution "Rebuild for $series."
+            fi
+            debuild -S -sa -k"$GPG_KEY_ID" -p"$SIGN"
+            dput "${{ vars.PPA_TARGET }}" "../$(dpkg-parsechangelog -S Source)_${v}_source.changes"
+          done
