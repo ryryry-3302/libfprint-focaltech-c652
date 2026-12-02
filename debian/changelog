@@ -1,3 +1,13 @@
+libfprint-2-tod1-focaltech-c652 (0.1.2) noble; urgency=medium
+
+  * Read the bulk USB endpoints from the device descriptors and accept frames
+    with trailing padding, supporting the bcdDevice 20.03 firmware variant
+    (e.g. Ninkear S14). Closes GitHub #3.
+  * Build against OpenCV 5 when available, falling back to OpenCV 4.
+  * Add Arch Linux / CachyOS install instructions.
+
+ -- Ryan Leong <rjleong2002@gmail.com>  Wed, 02 Dec 2026 12:00:00 +0800
+
 libfprint-2-tod1-focaltech-c652 (0.1.1) noble; urgency=medium
 
   * Reduce capture release debounce from 400 ms to 50 ms and remove shared
